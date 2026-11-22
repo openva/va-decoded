@@ -521,6 +521,8 @@ class State
             $bill->number = strtoupper($bill->number);
         }
 
+        $this->add_video_links($bills);
+
         $this->bills = $bills;
         return true;
     }
@@ -574,6 +576,134 @@ class State
     {
         $month = (int) date('n');
         return ($month >= 11 || $month <= 4) ? 86400 : 2635200;
+    }
+
+    /**
+     * Link each bill to video of the legislature discussing it, on Richmond Sunlight. The links
+     * are appended to the bill's catch line, because that's the only field of a bill that law
+     * pages display as HTML. If the video can't be retrieved, the bills are left as they are.
+     *
+     * @param array $bills the bills from get_amendment_attempts(), modified in place
+     */
+    private function add_video_links($bills)
+    {
+        global $cache;
+        $use_cache = isset($cache, $cache->cache);
+        $cache_key = 'rs-video-' . preg_replace('/[^A-Za-z0-9.-]/', '_', $this->section_number);
+
+        $json = $use_cache ? $cache->retrieve($cache_key) : false;
+        if ($json === false) {
+            $json = $this->fetch_video_clips();
+
+            if ($use_cache) {
+                // Remember failures only briefly, so that the video appears soon after an outage.
+                $ttl = ($json === 'unavailable') ? 300 : $this->amendment_attempts_ttl();
+                $cache->store($cache_key, $json, $ttl);
+            }
+        }
+
+        $clips = json_decode($json);
+        if (empty($clips) || !is_array($clips)) {
+            return;
+        }
+
+        // Group the clips by bill. They arrive in chronological order.
+        $clips_by_bill = [];
+        foreach ($clips as $clip) {
+            $clips_by_bill[$clip->year . '-' . strtolower($clip->bill_number)][] = $clip;
+        }
+
+        foreach ($bills as $bill) {
+            $key = $bill->year . '-' . strtolower($bill->number);
+            if (!empty($clips_by_bill[$key])) {
+                $bill->catch_line .= ' ' . $this->video_links_html($clips_by_bill[$key]);
+            }
+        }
+    }
+
+    /**
+     * Build the links to video of a single bill, one per video (at the first time that the bill
+     * comes up in it), labeled with the chamber and the date, e.g. "Video: House, Feb 6".
+     *
+     * @param array $clips the bill's clips, in chronological order
+     * @return string HTML
+     */
+    private function video_links_html($clips)
+    {
+        $links = [];
+        foreach ($clips as $clip) {
+            if (isset($links[$clip->slug])) {
+                continue;
+            }
+
+            $label = [];
+            if (!empty($clip->chamber)) {
+                $label[] = ucfirst($clip->chamber);
+            }
+            $time = empty($clip->date) ? false : strtotime($clip->date);
+            if ($time !== false) {
+                $label[] = date('M j', $time);
+            }
+            $label = empty($label) ? 'Watch' : implode(', ', $label);
+
+            $links[$clip->slug] = '<a href="' . htmlspecialchars($clip->url, ENT_QUOTES) . '">'
+                . htmlspecialchars($label) . '</a>';
+        }
+
+        return '<span class="bill-video">Video: ' . implode('; ', $links) . '</span>';
+    }
+
+    /**
+     * Fetch, from Richmond Sunlight, video of the legislature discussing bills that cite this
+     * section, keeping only the fields needed to link to each clip.
+     *
+     * @return string a JSON list of clips ('[]' if there are none), or 'unavailable' if the
+     *                request failed
+     */
+    private function fetch_video_clips()
+    {
+        $response = fetch_url('https://api.richmondsunlight.com/1.1/section-video/'
+            . $this->section_number . '.json');
+        $clips = ($response === false) ? null : json_decode($response);
+
+        // The API returns this error when there's no video of bills that cite the section.
+        if (isset($clips->error->message) && $clips->error->message === 'No Video Found') {
+            return '[]';
+        }
+
+        if (!is_array($clips)) {
+            return 'unavailable';
+        }
+
+        $trimmed = [];
+        foreach ($clips as $clip) {
+            // Link only to video pages on Richmond Sunlight. (Responses from before those pages
+            // existed have no URL, and link to the video file instead.)
+            $url = $clip->url ?? '';
+            if (strpos($url, 'https://www.richmondsunlight.com/video/') !== 0 || empty($clip->slug)) {
+                continue;
+            }
+
+            $trimmed[] = [
+                'slug' => $clip->slug,
+                'year' => $clip->year ?? null,
+                'bill_number' => $clip->bill_number ?? '',
+                'date' => $clip->date ?? null,
+                'chamber' => $clip->chamber ?? null,
+                'url' => $url,
+            ];
+        }
+
+        // If there are clips but none could be linked to, the API predates video pages. Treat that
+        // as a failure, so that it's retried soon, instead of caching that there's no video.
+        if (!empty($clips) && empty($trimmed)) {
+            return 'unavailable';
+        }
+
+        return json_encode(
+            $trimmed,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+        );
     }
 
 

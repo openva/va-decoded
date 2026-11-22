@@ -20,8 +20,32 @@ IMPORT_DIR="$APP_DIR/import-data"
 # the CodeDeploy bundle (like import-data/), so it survives deploys.
 STAMP="$APP_DIR/import-data.sha256"
 SCRATCH_DIR=$(mktemp -d)
-trap 'rm -rf "$SCRATCH_DIR"' EXIT
 LOG="$APP_DIR/update.log"
+
+# Everything below goes to $LOG, which cron never sees, so a failed run would
+# otherwise be silent: cron mails a job's output, not its exit status. Keep the
+# original stderr as fd 3, and send failures and warnings there too, so that
+# cron mails them (to MAILTO, in the crontab installed by after_install.sh).
+exec 3>&2
+
+# Report a problem that doesn't stop the run, in the log and to cron.
+warn() {
+    echo "$1"
+    echo "updater.sh: $1" >&3
+}
+
+on_exit() {
+    local status=$?
+    rm -rf "$SCRATCH_DIR"
+    if [ "$status" -ne 0 ]; then
+        # This run's lines of the log (from its "---" header), up to the last 40.
+        {
+            echo "updater.sh failed (exit $status). The end of this run's log, from $LOG:"
+            awk '/^--- / { n = 0 } { lines[n++] = $0 } END { for (i = (n > 40 ? n - 40 : 0); i < n; i++) print lines[i] }' "$LOG"
+        } >&3
+    fi
+}
+trap on_exit EXIT
 
 # The statedecoded CLI locates its includes/ directory relative to the current
 # working directory, so every invocation must run from the app root. Cron runs
@@ -131,7 +155,23 @@ if [ "$NEW_EDITION" = false ]; then
         # leaving it frozen at the last import would imply we had stopped
         # looking. A failure here is not fatal: the scrape did match, so the
         # site is correct, just stale-looking.
-        sd edition touch || echo "WARNING: could not update last-checked date."
+        #
+        # Check the command's output, not just its exit status: a statedecoded
+        # without "edition touch" treats it as "edition" and exits 0 without
+        # changing anything, which is how the date went stale in Oct-Nov 2026.
+        if touched=$(sd edition touch) && grep -q 'marked as checked' <<< "$touched"; then
+            echo "$touched"
+            # Purge Cloudflare, so readers see the new date now, rather than
+            # when the edge's copies of pages expire.
+            if purge_cloudflare; then
+                echo "Purged Cloudflare cache."
+            else
+                warn "WARNING: could not purge Cloudflare cache."
+            fi
+        else
+            echo "$touched"
+            warn "WARNING: could not update last-checked date."
+        fi
         echo "No changes detected. Done."
         exit 0
     fi
@@ -185,7 +225,7 @@ fi
 if purge_cloudflare; then
     echo "Purged Cloudflare cache."
 else
-    echo "WARNING: could not purge Cloudflare cache."
+    warn "WARNING: could not purge Cloudflare cache."
 fi
 
 # Record the scrape we just imported, so an unchanged future scrape is skipped.

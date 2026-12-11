@@ -492,24 +492,7 @@ class State
             return false;
         }
 
-        /*
-         * Check Memcached first. Crawlers request every section in turn, which would otherwise
-         * mean a call to Richmond Sunlight's API for every page view.
-         */
-        global $cache;
-        $use_cache = isset($cache, $cache->cache);
-        $cache_key = 'rs-bills-' . preg_replace('/[^A-Za-z0-9.-]/', '_', $this->section_number);
-
-        $json = $use_cache ? $cache->retrieve($cache_key) : false;
-        if ($json === false) {
-            $json = $this->fetch_amendment_attempts();
-
-            if ($use_cache) {
-                // Remember failures only briefly, so that the bills reappear soon after an outage.
-                $ttl = ($json === 'unavailable') ? 300 : $this->amendment_attempts_ttl();
-                $cache->store($cache_key, $json, $ttl);
-            }
-        }
+        $json = $this->richmond_sunlight_record('amendment_attempts', 'fetch_amendment_attempts');
 
         $bills = json_decode($json);
         if (empty($bills) || !is_array($bills)) {
@@ -536,7 +519,7 @@ class State
      */
     private function fetch_amendment_attempts()
     {
-        $response = fetch_url('https://api.richmondsunlight.com/1.1/bysection/'
+        $response = $this->richmond_sunlight_request('https://api.richmondsunlight.com/1.1/bysection/'
             . $this->section_number . '.json');
         $bills = ($response === false) ? null : json_decode($response);
 
@@ -567,15 +550,186 @@ class State
     }
 
     /**
-     * How long to cache a section's bills: a day from November through April, while bills are
-     * being filed and acted on, and a month the rest of the year.
+     * Get one of this law's records from Richmond Sunlight: from laws_meta, if it's been stored
+     * there recently enough, or else from Richmond Sunlight's API, storing the result in
+     * laws_meta so that later page views needn't call the API.
      *
-     * @return int seconds
+     * This is the pattern that upstream uses for court decisions (see get_court_decisions()),
+     * with one addition: records expire (see richmond_sunlight_max_age()), because bills are
+     * filed and acted on throughout the legislative session. Importing an edition also deletes
+     * that edition's laws_meta records, so the records are fetched anew after each import.
+     *
+     * A failed request isn't stored. If there's an expired record, it's used until a request
+     * succeeds. Either way, the failure is remembered in Memcached for five minutes, so that an
+     * outage isn't met with a request for every page view.
+     *
+     * @param string $meta_key the laws_meta key under which the record is stored
+     * @param string $fetch the name of the method that fetches the record from the API
+     * @return string JSON, or 'unavailable' if the record couldn't be retrieved
      */
-    private function amendment_attempts_ttl()
+    private function richmond_sunlight_record($meta_key, $fetch)
     {
-        $month = (int) date('n');
-        return ($month >= 11 || $month <= 4) ? 86400 : 2635200;
+        $stored = $this->stored_metadata($meta_key);
+        if ($stored !== false && $stored->age < $this->richmond_sunlight_max_age()) {
+            return $stored->value;
+        }
+        $fallback = ($stored !== false) ? $stored->value : 'unavailable';
+
+        $memcached = $this->rs_cache();
+        $failure_key = $this->rs_cache_key($meta_key . '-unavailable-');
+        if ($memcached && $memcached->get($failure_key) !== false) {
+            return $fallback;
+        }
+
+        $json = $this->$fetch();
+
+        if ($json === 'unavailable') {
+            if ($memcached) {
+                $memcached->set($failure_key, 'y', 300);
+            }
+            return $fallback;
+        }
+
+        $this->store_metadata($meta_key, $json);
+
+        return $json;
+    }
+
+    /**
+     * How long a record from Richmond Sunlight may be used before it's fetched again, in
+     * seconds: a day from November through April, while bills are being filed and acted on, and
+     * 30 days the rest of the year.
+     *
+     * @param int|null $month 1-12, or null for the current month
+     * @return int
+     */
+    private function richmond_sunlight_max_age($month = null)
+    {
+        $month = $month ?? (int) date('n');
+        return ($month >= 11 || $month <= 4) ? 86400 : 2592000;
+    }
+
+    /**
+     * Make a request to Richmond Sunlight's API. This is a method of its own so that tests can
+     * replace it, and never make real requests.
+     *
+     * @param string $url
+     * @return string|false the response body, or false if the request failed
+     */
+    protected function richmond_sunlight_request($url)
+    {
+        return fetch_url($url);
+    }
+
+    /**
+     * Retrieve a single piece of metadata about this law from laws_meta, and how long ago it was
+     * stored.
+     *
+     * Law::get_metadata() retrieves all of a law's metadata, but the law isn't available here,
+     * only its ID. If a record has been stored more than once (by simultaneous page views), the
+     * newest one is used. The age is calculated by MySQL, which also set date_created, so that a
+     * difference between PHP's and MySQL's time zones can't affect it.
+     *
+     * @param string $meta_key
+     * @return object|false with properties "value" (string) and "age" (int, in seconds), or
+     *                      false if there is no record
+     */
+    private function stored_metadata($meta_key)
+    {
+        global $db;
+        if (!isset($this->section_id, $db)) {
+            return false;
+        }
+
+        $sql = 'SELECT meta_value AS value,
+                    TIMESTAMPDIFF(SECOND, date_created, NOW()) AS age
+                FROM laws_meta
+                WHERE law_id = :law_id AND meta_key = :meta_key
+                ORDER BY id DESC
+                LIMIT 1';
+        $statement = $db->prepare($sql);
+        if ($statement === false) {
+            return false;
+        }
+        $result = $statement->execute([
+            ':law_id' => $this->section_id,
+            ':meta_key' => $meta_key
+        ]);
+        if ($result === false) {
+            return false;
+        }
+
+        $record = $statement->fetch(PDO::FETCH_OBJ);
+        if (empty($record) || !isset($record->value)) {
+            return false;
+        }
+        $record->age = (int) $record->age;
+
+        return $record;
+    }
+
+    /**
+     * Store a single piece of metadata about this law in laws_meta, as get_court_decisions()
+     * does, replacing any already stored under that key.
+     *
+     * @param string $meta_key
+     * @param string $meta_value
+     */
+    private function store_metadata($meta_key, $meta_value)
+    {
+        global $db;
+        if (!isset($this->section_id, $db)) {
+            return;
+        }
+
+        $sql = 'DELETE FROM laws_meta WHERE law_id = :law_id AND meta_key = :meta_key';
+        $statement = $db->prepare($sql);
+        if ($statement !== false) {
+            $statement->execute([
+                ':law_id' => $this->section_id,
+                ':meta_key' => $meta_key
+            ]);
+        }
+
+        $law = new Law();
+        $law->section_id = $this->section_id;
+        $law->metadata = new stdClass();
+        $law->metadata->{0} = new stdClass();
+        $law->metadata->{0}->key = $meta_key;
+        $law->metadata->{0}->value = $meta_value;
+        $law->store_metadata();
+    }
+
+    /**
+     * The Memcached connection, for remembering failed requests to Richmond Sunlight, or null if
+     * there's none.
+     *
+     * This bypasses upstream's Cache class, which prefixes keys with a hash of the hostname of the
+     * request. The site answers to vacode.org, www.vacode.org, and beta.vacode.org, so that
+     * prefix would track each hostname's failures separately.
+     *
+     * @return Memcached|null
+     */
+    private function rs_cache()
+    {
+        global $cache;
+        if (isset($cache, $cache->cache) && $cache->cache instanceof Memcached) {
+            return $cache->cache;
+        }
+        return null;
+    }
+
+    /**
+     * Build a Memcached key about one of this section's Richmond Sunlight records, the same for
+     * every hostname. It uses the prefix that upstream's Cache class gives vacode.org.
+     *
+     * @param string $type the kind of record, e.g. 'amendment_attempts-unavailable-'
+     * @return string
+     */
+    private function rs_cache_key($type)
+    {
+        return substr(md5('vacode.org'), 0, 8) . ':' . $type
+            . preg_replace('/[^A-Za-z0-9.-]/', '_', $this->section_number);
     }
 
     /**
@@ -587,20 +741,7 @@ class State
      */
     private function add_video_links($bills)
     {
-        global $cache;
-        $use_cache = isset($cache, $cache->cache);
-        $cache_key = 'rs-video-' . preg_replace('/[^A-Za-z0-9.-]/', '_', $this->section_number);
-
-        $json = $use_cache ? $cache->retrieve($cache_key) : false;
-        if ($json === false) {
-            $json = $this->fetch_video_clips();
-
-            if ($use_cache) {
-                // Remember failures only briefly, so that the video appears soon after an outage.
-                $ttl = ($json === 'unavailable') ? 300 : $this->amendment_attempts_ttl();
-                $cache->store($cache_key, $json, $ttl);
-            }
-        }
+        $json = $this->richmond_sunlight_record('amendment_video', 'fetch_video_clips');
 
         $clips = json_decode($json);
         if (empty($clips) || !is_array($clips)) {
@@ -662,7 +803,7 @@ class State
      */
     private function fetch_video_clips()
     {
-        $response = fetch_url('https://api.richmondsunlight.com/1.1/section-video/'
+        $response = $this->richmond_sunlight_request('https://api.richmondsunlight.com/1.1/section-video/'
             . $this->section_number . '.json');
         $clips = ($response === false) ? null : json_decode($response);
 

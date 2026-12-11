@@ -1,0 +1,8 @@
+# Additions to statedecoded's Docker environment (deploy/docker-compose.yml in statedecoded) for
+# running va-decoded's tests in it. docker-test.sh applies this on top of that file.
+
+services:
+  app:
+    volumes:
+      # This repository, so that its tests can run in statedecoded's app container.
+      - ${VA_DECODED_DIR:?run tests with docker-test.sh}:/va-decoded:ro

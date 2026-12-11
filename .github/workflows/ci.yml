@@ -26,6 +26,12 @@ jobs:
           --health-timeout=5s
           --health-retries=15
 
+      # For va-decoded's tests of remembering failed requests to Richmond Sunlight.
+      memcached:
+        image: memcached:1.6-alpine
+        ports:
+          - 11211:11211
+
     steps:
       - name: Check out va-decoded (configuration)
         uses: actions/checkout@v7
@@ -43,7 +49,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: pdo_mysql, intl, xsl, zip, gd, tidy, mbstring
+          extensions: pdo_mysql, intl, xsl, zip, gd, tidy, mbstring, memcached
           tools: composer
           coverage: none
 
@@ -128,3 +134,17 @@ jobs:
           STATEDECODED_CONFIG: deploy/docker/config/config-test.inc.docker.php
           PDO_DSN_TEST: "mysql:dbname=statedecoded_test;host=127.0.0.1;charset=utf8"
         run: vendor/bin/phpunit -c includes/test/phpunit.xml
+
+      # statedecoded's tests above use its own State class, so they never run Virginia's. These
+      # do, using statedecoded's harness and test database. See tests/README.md.
+      - name: PHPUnit (va-decoded)
+        working-directory: va-decoded
+        env:
+          STATEDECODED_DIR: ${{ github.workspace }}/statedecoded
+          STATEDECODED_CONFIG: ${{ github.workspace }}/statedecoded/deploy/docker/config/config-test.inc.docker.php
+          PDO_DSN_TEST: "mysql:dbname=statedecoded_test;host=127.0.0.1;charset=utf8"
+          MEMCACHED_HOST: 127.0.0.1
+        # Every test must run here: one skipped for want of a migration or of Memcached fails.
+        run: |
+          (cd ../statedecoded && php statedecoded -c deploy/docker/config/config-test.inc.docker.php migrate)
+          ../statedecoded/vendor/bin/phpunit -c tests/phpunit.xml --fail-on-skipped
